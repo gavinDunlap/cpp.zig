@@ -7,7 +7,8 @@ const util = @import("util.zig");
 pub fn generateTypeSig(f: anytype, gpa: std.mem.Allocator, data: TokenContainer) ![]u8 {
     comptime {
         debug.assert(@hasField(@TypeOf(f), "arguments"));
-        debug.assert(@FieldType(@TypeOf(f), "arguments") == []Argument);
+        debug.assert(@FieldType(@TypeOf(f), "arguments") == []Argument or
+            @FieldType(@TypeOf(f), "arguments") == []const Argument);
     }
 
     var writer: std.Io.Writer.Allocating = std.Io.Writer.Allocating.init(gpa);
@@ -76,17 +77,18 @@ fn writeMangledArguments(
     return writer.toOwnedSlice();
 }
 
+const SearchType = struct {
+    name: []const u8,
+    type: enum {
+        boolean,
+        id,
+        arrayOfStructures,
+        idIterator,
+    },
+};
+
 pub fn damagedType(t: anytype, data: TokenContainer) bool {
     const T = @TypeOf(t);
-
-    const SearchType = struct {
-        name: []const u8,
-        type: enum {
-            boolean,
-            id,
-            arrayOfStructures,
-        },
-    };
 
     if (@typeInfo(T) == .@"union") {
         switch (t) {
@@ -101,41 +103,97 @@ pub fn damagedType(t: anytype, data: TokenContainer) bool {
         .{ .name = "context", .type = .id },
         .{ .name = "type", .type = .id },
         .{ .name = "arguments", .type = .arrayOfStructures },
+        .{ .name = "bases", .type = .arrayOfStructures },
         .{ .name = "returns", .type = .id },
     };
 
     inline for (checks) |check| {
-        switch (check.type) {
+        if (@hasField(T, check.name)) switch (check.type) {
             .boolean => {
-                if (@hasField(T, check.name)) {
-                    if (@field(t, check.name)) return true;
-                }
+                if (@field(t, check.name)) return true;
             },
             .id => {
-                if (@hasField(T, check.name)) {
-                    switch (@FieldType(T, check.name)) {
-                        []u8, []const u8 => {
-                            const field = data.find(@field(t, check.name)) orelse return true;
-                            switch (field) {
-                                inline else => |f| if (damagedType(f, data)) return true,
-                            }
-                        },
-                        ?[]u8, ?[]const u8 => {},
-                        else => @compileError("Error field \"" + check.name + "\" on type \"" + @typeName(T) ++ "\" is an invalid type!"),
-                    }
+                switch (@FieldType(T, check.name)) {
+                    []u8, []const u8 => {
+                        std.log.debug("{s}: {s}", .{ check.name, @field(t, check.name) });
+                        const field = data.find(@field(t, check.name)) orelse return true;
+                        switch (field) {
+                            inline else => |f| if (damagedType(f, data)) return true,
+                        }
+                    },
+                    ?[]u8, ?[]const u8 => {
+                        if (@field(t, check.name) != null) {
+                            const field = data.find(@field(t, check.name).?) orelse return true;
+                            if (damagedType(field, data)) return true;
+                        }
+                    },
+                    else => @compileError("Error field \"" + check.name + "\" on type \"" + @typeName(T) ++ "\" is an invalid type!"),
                 }
             },
             .arrayOfStructures => {
-                if (@hasField(T, check.name)) {
-                    for (@field(t, check.name)) |v| {
-                        if (damagedType(v, data)) return true;
-                    }
+                for (@field(t, check.name)) |v|
+                    if (damagedType(v, data)) return true;
+            },
+            .idIterator => {
+                switch (@FieldType(T, check.name)) {
+                    []const u8, []u8 => {
+                        var it = std.mem.splitScalar(u8, @field(t, check.name), ' ');
+                        while (it.next()) |id|
+                            if (damagedType(data.find(id) orelse return true, data)) return true;
+                    },
+                    ?[]const u8, ?[]u8 => {
+                        if (@field(t, check.name)) |val| {
+                            var it = std.mem.splitScalar(u8, val, ' ');
+                            while (it.next()) |id|
+                                if (damagedType(data.find(id) orelse return true, data)) return true;
+                        }
+                    },
+                    else => void{},
                 }
             },
-        }
+        };
     }
 
     return false;
+}
+
+pub fn hasAccess(t: anytype, data: TokenContainer) BrokenType!bool {
+    const T = @TypeOf(t);
+    const field = "access";
+
+    const searches = [_]SearchType{
+        .{
+            .name = "type",
+            .type = .id,
+        },
+    };
+
+    if (@hasField(T, field)) {
+        const FieldT = @FieldType(T, field);
+        switch (FieldT) {
+            ?Access => {
+                if (@field(t, field)) |val| {
+                    return val == .public;
+                } else return true;
+            },
+            Access => {
+                return @field(t, field) == .public;
+            },
+            else => return true,
+        }
+    } else return true;
+
+    inline for (searches) |val| {
+        if (@hasField(T, val.name)) {
+            switch (val.type) {
+                .id => {
+                    if (!hasAccess(@field(t, val.name), data))
+                        return false;
+                },
+                else => void{},
+            }
+        }
+    }
 }
 
 const typeMap = std.static_string_map.StaticStringMap(struct { []const u8, enum {
@@ -521,7 +579,7 @@ pub const Class = struct {
         for (bases[1..]) |baseVal| {
             const base = switch (data.find(baseVal.type) orelse return DataSearch.MissingID) {
                 .Class, .Struct => |v| v,
-                else => @panic("Error, reached undefined behavior!"),
+                else => unreachable,
             };
             switch (baseVal.access) {
                 .private, .protected => {
@@ -771,12 +829,10 @@ pub const Class = struct {
             for (entry.value_ptr.items) |methodId| {
                 const method = data.get(.Method).get(methodId) orelse return DataSearch.MissingID;
                 const sig = try generateTypeSig(method, gpa, data);
-                const prefix = if (method.@"const") "const " else "";
                 defer gpa.free(sig);
-                //     pub inline fn myFunci(self: *(overloadTableFmt), arg_0: i) void {
-                //          const parent = @as(*(MyClass.id), @fieldParentPtr("myFunc", self));
-                //          return _ZN7MyClass6myFuncEi(parent, arg_0);
-                //     }
+                const prefix = if (method.@"const") "const " else "";
+                if (methods.get(method.name).?.items.len > 1) continue;
+                defer gpa.free(sig);
                 try out.print(
                     \\pub inline fn @"{s}{s}"(self: *{s}
                 ++ overloadTableFmt ++
@@ -1189,7 +1245,13 @@ pub const PointerType = struct {
     size: u64 = 8,
     @"align": u64 = 8,
     pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
-        const namespaced = try namespacedType(self.type, data, gpa);
+        const namespaced = namespacedType(self.type, data, gpa) catch |err| switch (err) {
+            error.BrokenType, error.MissingID => {
+                try writer.print("const {s} = ?*anyopaque; //ptr type\n", .{self.id});
+                return;
+            },
+            else => return err,
+        };
         defer gpa.free(namespaced);
         try writer.print("const {s} = ?*{s}; //ptr type\n", .{ self.id, namespaced });
     }
@@ -1483,6 +1545,7 @@ pub const Typedef = struct {
     type: []u8,
     context: []u8,
     line: u64,
+    access: ?Access = null,
 
     /// This Context is specifically for the following case
     /// ```cpp
@@ -1542,13 +1605,12 @@ pub const Typedef = struct {
     };
 
     pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, ctx: Context, writer: *std.Io.Writer) !void {
-        if (damagedType(self.type, data))
-            return;
-
         const namespaced = namespacedType(self.type, data, gpa) catch |err| switch (err) {
-            error.MissingID => return,
+            error.BrokenType, error.MissingID => return,
             else => return err,
         };
+        std.log.debug("found alias: {s} -> {s}", .{ self.id, namespaced });
+        if (self.access orelse .public != .public) return;
         defer gpa.free(namespaced);
 
         if (!std.mem.eql(u8, ctx.defs.get(.fromTypedef(self)).?, self.id)) {
@@ -1581,17 +1643,18 @@ pub const ArrayType = struct {
     min: u64,
     max: ?u64 = null,
     pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
-        _ = gpa;
-        if (damagedType(data.find(self.type) orelse return, data)) return;
+        if (damagedType(data.find(self.type) orelse return, data) and try hasAccess(self.id, data)) return;
+        const id = try namespacedType(self.id, data, gpa);
+        defer gpa.free(id);
         if (self.max) |m| {
             try writer.print("const {s} = ?[{d}]{s}; // arr type\n", .{
-                self.id,
+                id,
                 m - self.min + 1,
                 self.type,
             });
         } else {
             try writer.print("const {s} = ?[*]{s}; // arr type\n", .{
-                self.id,
+                id,
                 self.type,
             });
         }
@@ -1735,7 +1798,7 @@ pub const ElaboratedType = struct {
     pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
         if (damagedType(self.type, data)) return;
 
-        const namespaced = try namespacedType(self.id, data, gpa);
+        const namespaced = try namespacedType(self.type, data, gpa);
         defer gpa.free(namespaced);
         try writer.print(
             \\const {s} = {s}; // elaborated type
@@ -1929,10 +1992,7 @@ pub fn namespacedType(id: []const u8, data: TokenContainer, gpa: std.mem.Allocat
                 if (damagedType(id, data)) return BrokenType.BrokenType;
                 if (comptime @hasField(Type, "context")) {
                     if (@as(?[]const u8, selfVal.context)) |ctx| {
-                        const parent = namespacedType(ctx, data, gpa) catch |err| switch (err) {
-                            error.MissingID => std.debug.panic("Error, missing id {s}", .{ctx}),
-                            else => return err,
-                        };
+                        const parent = try namespacedType(ctx, data, gpa);
                         defer gpa.free(parent);
                         return try std.mem.concat(
                             gpa,
