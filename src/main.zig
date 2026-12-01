@@ -69,8 +69,8 @@ fn getAST(io: std.Io, gpa: std.mem.Allocator, path: []const u8, flags: []const [
 fn isInFieldArray(comptime T: type, itemType: []const u8) ?std.meta.FieldEnum(T) {
     comptime std.debug.assert(@typeInfo(T) == .@"struct");
 
-    inline for (@typeInfo(T).@"struct".fields, std.enums.values(std.meta.FieldEnum(T))) |field, e| {
-        const info = @typeInfo(field.type);
+    inline for (@typeInfo(T).@"struct".field_types, std.enums.values(std.meta.FieldEnum(T))) |Field, e| {
+        const info = @typeInfo(Field);
         switch (info) {
             .pointer => |ptr| {
                 if (ptr.size != .slice) continue;
@@ -135,12 +135,11 @@ fn parseTokens(gpa: std.mem.Allocator, input: []const u8) !TokenContainer {
                             if (isInFieldArray(T, element_name.local)) |v| {
                                 switch (v) {
                                     inline else => |tag| {
-                                        const info = comptime fieldInfo(T, tag);
-                                        switch (@typeInfo(info.type)) {
+                                        switch (@typeInfo(@FieldType(T, @tagName(tag)))) {
                                             .pointer => |p| {
                                                 if (@typeInfo(p.child) != .@"struct")
                                                     continue;
-                                                const args = &@field(s.*, info.name);
+                                                const args = &@field(s.*, @tagName(tag));
                                                 args.* = try gpa.realloc(args.*, args.len + 1);
                                                 const TPrime = p.child;
                                                 var arg: TPrime = undefined;
@@ -165,8 +164,9 @@ fn parseTokens(gpa: std.mem.Allocator, input: []const u8) !TokenContainer {
                     inline else => |v| {
                         const T = token.StructType(v);
                         var m: T = undefined;
-                        inline for (@typeInfo(T).@"struct".fields) |field| {
-                            if (field.defaultValue()) |d| @field(m, field.name) = d;
+                        const info = @typeInfo(T).@"struct";
+                        inline for (info.field_names, info.field_types, info.field_attrs) |field, Field, attr| {
+                            if (attr.defaultValue(Field)) |d| @field(m, field) = d;
                         }
                         for (0..reader.attributeCount()) |i| {
                             const attribute_name = reader.attributeNameNs(i);
@@ -237,8 +237,7 @@ pub fn main(init: std.process.Init) !void {
     var writer = file.writer(init.io, &writeBuf);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const xmlArgs, const argsI = for (args[1..], 1..) |arg, i| {
-        if (std.mem.eql(u8, arg, "--")) break 
-            .{ args[i + 1 ..], i };
+        if (std.mem.eql(u8, arg, "--")) break .{ args[i + 1 ..], i };
     } else .{ &.{}, args.len };
 
     for (args[1..argsI]) |arg|

@@ -26,9 +26,7 @@ pub fn build(b: *std.Build) void {
     const runExe = b.addRunArtifact(exe);
     runStep.dependOn(&runExe.step);
 
-    if (b.args) |args| {
-        runExe.addArgs(args);
-    }
+    runExe.addPassthruArgs();
 
     const runTest = b.step("test", "runs tests");
     runTest.dependOn(&exe.step);
@@ -66,4 +64,7 @@ pub fn build(b: *std.Build) void {
     });
     testExe.step.dependOn(&runTool.step);
     runTest.dependOn(&b.addRunArtifact(testExe).step);
+
+    const checkStep = b.step("check", "check source files validity");
+    checkStep.dependOn(&exe.step);
 }

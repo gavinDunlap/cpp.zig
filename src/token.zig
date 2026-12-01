@@ -148,7 +148,7 @@ pub fn damagedType(t: anytype, data: TokenContainer) bool {
                                 if (damagedType(data.find(id) orelse return true, data)) return true;
                         }
                     },
-                    else => void{},
+                    else => {},
                 }
             },
         };
@@ -190,7 +190,7 @@ pub fn hasAccess(t: anytype, data: TokenContainer) BrokenType!bool {
                     if (!hasAccess(@field(t, val.name), data))
                         return false;
                 },
-                else => void{},
+                else => {},
             }
         }
     }
@@ -612,7 +612,7 @@ pub const Class = struct {
             }
         }.lt;
 
-        std.mem.sort(Field, fieldList.items, void{}, cmp);
+        std.mem.sort(Field, fieldList.items, {}, cmp);
 
         for (fieldList.items) |field| {
             // explicit padding
@@ -731,7 +731,7 @@ pub const Class = struct {
                 }
             }
         }.lt;
-        std.mem.sort(VirtualUnion, arrList.items, void{}, cmp);
+        std.mem.sort(VirtualUnion, arrList.items, {}, cmp);
 
         return arrList.toOwnedSlice(gpa);
     }
@@ -1362,13 +1362,13 @@ pub const Namespace = struct {
 
                 var names: [values.len][]const u8 = undefined;
                 var types: [values.len]type = undefined;
-                const attrs = &[1]std.builtin.Type.StructField.Attributes{
+                const attrs: []const std.builtin.Type.Struct.FieldAttributes = &@as([values.len]std.lang.Type.Struct.FieldAttributes, @splat(
                     .{
                         .@"align" = null,
                         .@"comptime" = false,
                         .default_value_ptr = null,
                     },
-                } ** values.len;
+                ));
 
                 for (values, 0..) |member, i| {
                     names[i] = @tagName(member);
@@ -1388,22 +1388,23 @@ pub const Namespace = struct {
 
         pub fn init(gpa: std.mem.Allocator, data: TokenContainer) !Context {
             var ctx: Context = undefined;
-            inline for (@typeInfo(Context.ContextData).@"struct".fields) |fieldInfo| {
-                const FieldType = fieldInfo.type;
+            const info = @typeInfo(Context.ContextData).@"struct";
+            inline for (info.field_names, info.field_types) |field, T| {
+                const FieldType = T;
                 switch (@typeInfo(FieldType)) {
                     .@"struct" => {
                         const InitType = util.DeclType(FieldType, "init");
                         if (InitType == FieldType) {
-                            @field(ctx.data, fieldInfo.name) = @field(FieldType, "init");
+                            @field(ctx.data, field) = @field(FieldType, "init");
                         } else {
                             switch (@typeInfo(InitType)) {
                                 .@"fn" => |func| {
                                     if ((func.return_type orelse void) != FieldType // no point in calling
-                                    and @typeInfo((func.return_type orelse void)) != .error_union and func.params.len > 2 // we only can supply 2
+                                    and @typeInfo((func.return_type orelse void)) != .error_union and func.param_types.len > 2 // we only can supply 2
                                     )
                                         continue;
-                                    const shouldCare: bool = inline for (func.params) |p| {
-                                        if (p.type) |v| {
+                                    const shouldCare: bool = inline for (func.param_types) |p| {
+                                        if (p) |v| {
                                             if (v != TokenContainer and v != std.mem.Allocator) break false;
                                         }
                                     } else true;
@@ -1411,8 +1412,8 @@ pub const Namespace = struct {
                                     if (shouldCare) {
                                         const Args = std.meta.ArgsTuple(InitType);
                                         var a: Args = undefined;
-                                        inline for (@typeInfo(InitType).@"fn".params, 0..) |p, i| {
-                                            a[i] = switch (p.type orelse unreachable) {
+                                        inline for (@typeInfo(InitType).@"fn".param_types, 0..) |P, i| {
+                                            a[i] = switch (P orelse unreachable) {
                                                 TokenContainer => data,
                                                 std.mem.Allocator => gpa,
                                                 else => unreachable,
@@ -1423,35 +1424,36 @@ pub const Namespace = struct {
                                                 if (err.payload != FieldType)
                                                     continue
                                                 else {
-                                                    @field(ctx.data, fieldInfo.name) = try @call(.auto, @field(FieldType, "init"), a);
+                                                    @field(ctx.data, field) = try @call(.auto, @field(FieldType, "init"), a);
                                                     continue;
                                                 }
                                             },
-                                            else => void{},
+                                            else => {},
                                         }
-                                        @field(ctx.data, fieldInfo.name) = @call(.auto, @field(FieldType, "init"), a);
+                                        @field(ctx.data, field) = @call(.auto, @field(FieldType, "init"), a);
                                     }
                                 },
-                                else => void{},
+                                else => {},
                             }
                         }
                     },
-                    else => void{},
+                    else => {},
                 }
             }
             return ctx;
         }
 
         pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
-            inline for (@typeInfo(@TypeOf(self.data)).@"struct".fields) |fieldInfo| {
-                switch (@typeInfo(fieldInfo.type)) {
+            const info = @typeInfo(@TypeOf(self.data)).@"struct";
+            inline for (info.field_names, info.field_types) |field, T| {
+                switch (@typeInfo(T)) {
                     .@"struct" => {
-                        if (@hasDecl(fieldInfo.type, "deinit")) {
-                            const FnType = util.DeclType(fieldInfo.type, "deinit");
-                            std.debug.assert(FnType == fn (fieldInfo.type, std.mem.Allocator) void //
-                            or FnType == fn (*fieldInfo.type, std.mem.Allocator) void //
+                        if (@hasDecl(T, "deinit")) {
+                            const FnType = util.DeclType(T, "deinit");
+                            std.debug.assert(FnType == fn (T, std.mem.Allocator) void //
+                            or FnType == fn (*T, std.mem.Allocator) void //
                             );
-                            @field(self.data, fieldInfo.name).deinit(gpa);
+                            @field(self.data, field).deinit(gpa);
                         }
                     },
                     else => continue,
@@ -1590,7 +1592,7 @@ pub const Typedef = struct {
             };
             inline for (structureMembers) |member|
                 for (data.get(member).values()) |v|
-                    try self.structures.put(gpa, v.name, void{});
+                    try self.structures.put(gpa, v.name, {});
 
             for (data.get(.Typedef).values()) |typedef| {
                 try self.defs.put(gpa, .fromTypedef(typedef), typedef.id);
@@ -1929,31 +1931,31 @@ pub fn setValue(
     name: []const u8,
     value: []const u8,
 ) error{ InvalidField, InvalidType, InvalidCharacter, Overflow, OutOfMemory }!void {
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        if (std.mem.eql(u8, field.name, name)) {
-            if (field.type == []u8 or field.type == []const u8) {
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field, FieldType| {
+        if (std.mem.eql(u8, field, name)) {
+            if (FieldType == []u8 or FieldType == []const u8) {
                 const mem = try gpa.alloc(u8, value.len);
                 @memcpy(mem, value);
-                @field(m, field.name) = mem;
-            } else switch (@typeInfo(field.type)) {
+                @field(m, field) = mem;
+            } else switch (@typeInfo(FieldType)) {
                 .int => {
-                    const val = try std.fmt.parseInt(field.type, value, 0);
-                    @field(m, field.name) = val;
+                    const val = try std.fmt.parseInt(FieldType, value, 0);
+                    @field(m, field) = val;
                 },
                 .float => {
-                    const val = try std.fmt.parseFloat(field.type, value, 0);
-                    @field(m, field.name) = val;
+                    const val = try std.fmt.parseFloat(FieldType, value, 0);
+                    @field(m, field) = val;
                 },
                 .@"enum" => |e| {
-                    inline for (comptime std.enums.values(field.type)) |tag| {
+                    inline for (comptime std.enums.values(FieldType)) |tag| {
                         if (std.mem.eql(u8, @tagName(tag), value)) {
-                            @field(m, field.name) = tag;
+                            @field(m, field) = tag;
                             break;
                         }
-                    } else if (!e.is_exhaustive) @field(m, field.name) = try std.fmt.parseInt(e.tag_type, value, 0);
+                    } else if (e.mode == std.lang.Type.Enum.Mode.nonexhaustive) @field(m, field) = try std.fmt.parseInt(e.tag_type, value, 0);
                 },
                 .bool => {
-                    @field(m, field.name) = std.mem.eql(u8, "1", value);
+                    @field(m, field) = std.mem.eql(u8, "1", value);
                 },
                 .optional => |opt| {
                     if (value.len != 0) {
@@ -1962,8 +1964,8 @@ pub fn setValue(
                         };
                         var t: Temporary = undefined;
                         try setValue(Temporary, &t, gpa, "x", value);
-                        @field(m, field.name) = t.x;
-                    } else @field(m, field.name) = null;
+                        @field(m, field) = t.x;
+                    } else @field(m, field) = null;
                 },
                 else => return,
             }
@@ -2056,9 +2058,9 @@ pub fn deinitToken(comptime T: type) fn (*T, std.mem.Allocator) void {
                 .@"struct" => |str| {
                     if (@hasDecl(T, "deinit"))
                         self.deinit(gpa)
-                    else inline for (str.fields) |field|
-                        if (!util.isFundamental(field.type))
-                            deinitToken(field.type)(&@field(self, field.name), gpa);
+                    else inline for (str.field_names, str.field_types) |field, Type|
+                        if (!util.isFundamental(Type))
+                            deinitToken(Type)(&@field(self, field), gpa);
                 },
                 .optional => |opt| {
                     if (self.*) |*val|
@@ -2090,7 +2092,7 @@ pub const TokenUnion: type = CreateTokenUnion(std.enums.values(@"type"));
 pub fn CreateTokenUnion(comptime types: []const @"type") type {
     var typeNames: [types.len][]const u8 = undefined;
     var fieldTypes: [types.len]type = undefined;
-    var fieldAttrs = [1]std.builtin.Type.UnionField.Attributes{.{ .@"align" = null }} ** types.len;
+    var fieldAttrs = @as([types.len]std.lang.Type.Union.FieldAttributes, @splat(.{ .@"align" = null }));
     for (types, 0..) |t, i| {
         typeNames[i] = @tagName(t);
         fieldTypes[i] = StructType(t);
@@ -2154,7 +2156,7 @@ fn getTypeSize(token: anytype, data: TokenContainer) (DataSearch || BrokenType)!
                 underlyingInfo.@"1",
             };
         },
-        else => void{},
+        else => {},
     }
 
     const @"align" = switch (underlying) {

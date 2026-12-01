@@ -11,12 +11,12 @@ pub const Data: type = EnumMap();
 fn EnumMap() type {
     const count: comptime_int = std.enums.values(token.type).len;
     var typeNames: [count][]const u8 = undefined;
-    var typeAttrs: [count]std.builtin.Type.StructField.Attributes = undefined;
+    var typeAttrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
     var typeTypes: [count]type = undefined;
     for (std.enums.values(token.type), 0..) |value, i| {
         typeNames[i] = @tagName(value);
         typeTypes[i] = std.array_hash_map.String(token.StructType(value));
-        typeAttrs[i] = std.builtin.Type.StructField.Attributes{
+        typeAttrs[i] = std.lang.Type.Struct.FieldAttributes{
             .@"align" = null,
             .@"comptime" = false,
         };
@@ -32,8 +32,8 @@ fn EnumMap() type {
 
 pub fn init() TokenContainer {
     var self: TokenContainer = undefined;
-    inline for (@typeInfo(Data).@"struct".fields) |value|
-        @field(self.data, value.name) = .empty;
+    inline for (@typeInfo(Data).@"struct".field_names) |value|
+        @field(self.data, value) = .empty;
     return self;
 }
 
