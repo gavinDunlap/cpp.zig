@@ -196,10 +196,7 @@ pub fn hasAccess(t: anytype, data: TokenContainer) BrokenType!bool {
     }
 }
 
-const typeMap = std.static_string_map.StaticStringMap(struct { []const u8, enum {
-    custom,
-    primitive,
-} }).initComptime(&.{
+const typeMap = std.static_string_map.StaticStringMap(struct { []const u8, enum { custom, primitive } }).initComptime(&.{
     .{ "void", .{ "v", .primitive } },
     .{ "wchar_t", .{ "w", .primitive } },
     .{ "bool", .{ "b", .primitive } },
@@ -502,13 +499,12 @@ pub const Class = struct {
             }
         }
         {
-            const methodData = context.data.get(self.id) orelse return DataSearch.MissingID;
             const methods = try self.concatMethods(gpa, data, context);
             defer gpa.free(methods);
             for (methods) |method| {
                 // we overloaded exception, we manage later
-                if (methodData.get(method.name)) |v|
-                    if (v.items.len > 1) continue;
+                if (context.overloadCount(data, self.id, method.name) orelse 0 > 1)
+                    continue;
                 // inline methods have no labels, so we can't link
                 if (damagedType(method, data)) continue;
                 // we won't print it, it's internal only
@@ -606,13 +602,13 @@ pub const Class = struct {
             }
         }
 
-        const cmp = struct {
+        const lt = struct {
             pub fn lt(_: void, a: Field, b: Field) bool {
                 return a.offset < b.offset;
             }
         }.lt;
 
-        std.mem.sort(Field, fieldList.items, {}, cmp);
+        std.mem.sort(Field, fieldList.items, {}, lt);
 
         for (fieldList.items) |field| {
             // explicit padding
@@ -703,8 +699,7 @@ pub const Class = struct {
         var it = self.memberIterator();
         while (it.next()) |member| {
             switch (data.find(member) orelse continue) {
-                .Destructor,
-                => |v| if (v.virtual) try arrList.append(gpa, .{ .Destructor = v }),
+                .Destructor => |v| if (v.virtual) try arrList.append(gpa, .{ .Destructor = v }),
                 else => continue,
             }
         }
@@ -816,9 +811,8 @@ pub const Class = struct {
         }
         var it = methods.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.items.len < 2) {
+            if (entry.value_ptr.items.len < 2) // it's not overloaded
                 continue;
-            }
             // overload
             try out.print(
                 \\pub const 
@@ -831,8 +825,6 @@ pub const Class = struct {
                 const sig = try generateTypeSig(method, gpa, data);
                 defer gpa.free(sig);
                 const prefix = if (method.@"const") "const " else "";
-                if (methods.get(method.name).?.items.len > 1) continue;
-                defer gpa.free(sig);
                 try out.print(
                     \\pub inline fn @"{s}{s}"(self: *{s}
                 ++ overloadTableFmt ++
@@ -1485,13 +1477,9 @@ pub const Namespace = struct {
             else
                 false;
 
-        if (selfM) |s|
-            if (isroot)
-                try writer.print("const {s} = @This();\n", .{s.id});
-
         if (!isroot)
             if (selfM) |self|
-                try writer.print("const {s} = struct {{\n", .{self.id});
+                try writer.print("pub const {s} = struct {{\n", .{self.name});
 
         inline for (members) |member| {
             const values = data.get(member);
@@ -1534,9 +1522,8 @@ pub const Namespace = struct {
             }
         }
         if (!isroot)
-            if (selfM) |s| {
+            if (selfM) |_| {
                 try writer.print("}};\n", .{});
-                try writer.print("pub const {s} = {s};\n", .{ s.name, s.id });
             };
     }
 };
@@ -1607,35 +1594,26 @@ pub const Typedef = struct {
     };
 
     pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, ctx: Context, writer: *std.Io.Writer) !void {
+        _ = .{ ctx, writer };
         const namespaced = namespacedType(self.type, data, gpa) catch |err| switch (err) {
             error.BrokenType, error.MissingID => return,
             else => return err,
         };
-        std.log.debug("found alias: {s} -> {s}", .{ self.id, namespaced });
         if (self.access orelse .public != .public) return;
         defer gpa.free(namespaced);
 
-        if (!std.mem.eql(u8, ctx.defs.get(.fromTypedef(self)).?, self.id)) {
-            return try writer.print(
-                \\const {s} = {s}; // typedef
-                \\
-            , .{ self.id, namespaced });
-        }
-
-        if (ctx.structures.get(self.name)) |_| {
-            std.log.debug("prexisitng type {s}", .{self.name});
-            try writer.print(
-                \\const {s} = {s}; // typedef
-                \\
-            , .{ self.id, namespaced });
-        } else {
-            std.log.debug("not prexisitng type {s}", .{self.name});
-            try writer.print(
-                \\pub const {s} = {s}; // typedef
-                \\const {s} = {s};
-                \\
-            , .{ self.name, namespaced, self.id, namespaced });
-        }
+        // if (ctx.structures.get(self.name)) |_| {
+        // try writer.print(
+        // \\pub const {s} = {s}; // typedef
+        // \\
+        // , .{ self.id, namespaced });
+        // } else {
+        // try writer.print(
+        // \\pub const {s} = {s}; // typedef
+        // \\const {s} = {s};
+        // \\
+        // , .{ self.name, namespaced, self.id, namespaced });
+        // }
     }
 };
 
@@ -1718,14 +1696,8 @@ pub const Function = struct {
         if (!self.hasLabel())
             return;
 
-        const fns = ctx.data.get(self.name) orelse {
-            std.log.debug("function named {s}", .{self.name});
-            unreachable;
-        };
+        const fns = ctx.data.get(self.name) orelse return error.MissingID;
         const overloaded: bool = fns.items.len > 1;
-
-        if (overloaded)
-            std.log.debug("function {s} {d} overloads", .{ self.name, fns.items.len });
 
         // if first overloaded item
         if (overloaded and std.mem.eql(u8, fns.items[0], self.id)) {
@@ -1740,7 +1712,6 @@ pub const Function = struct {
         try writer.print(
             \\extern "c" fn @"{s}"(
         , .{externName});
-        // for (self.arguments) |arg| {}
         for (self.arguments) |arg| {
             try writer.print(
                 \\{s}, 
@@ -1856,15 +1827,9 @@ pub const FunctionType = struct {
         gpa: std.mem.Allocator,
         data: TokenContainer,
     ) (DataSearch || std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
-        var writer = std.Io.Writer.Allocating.init(gpa);
-        errdefer writer.deinit();
-
         const args = try writeMangledArguments(self.arguments, gpa, data);
         defer gpa.free(args);
-        try writer.writer.print(
-            \\F{s}E
-        , .{args});
-        return writer.toOwnedSlice();
+        return gpa.print("F{s}E", .{args});
     }
 
     pub fn write(self: FunctionType, gpa: std.mem.Allocator, data: TokenContainer, _: void, out: *std.Io.Writer) !void {
@@ -1994,17 +1959,23 @@ pub fn namespacedType(id: []const u8, data: TokenContainer, gpa: std.mem.Allocat
                 if (damagedType(id, data)) return BrokenType.BrokenType;
                 if (comptime @hasField(Type, "context")) {
                     if (@as(?[]const u8, selfVal.context)) |ctx| {
-                        const parent = try namespacedType(ctx, data, gpa);
-                        defer gpa.free(parent);
-                        return try std.mem.concat(
-                            gpa,
-                            u8,
-                            &.{
-                                parent,
-                                ".",
-                                selfVal.id,
-                            },
-                        );
+                        if (std.mem.eql(u8, ctx, Namespace.rootNamespaceId)) {
+                            return try gpa.print("{s}", .{
+                                if (comptime @hasField(Type, "name")) selfVal.name else selfVal.id,
+                            });
+                        } else {
+                            const parent = try namespacedType(ctx, data, gpa);
+                            defer gpa.free(parent);
+                            return try std.mem.concat(
+                                gpa,
+                                u8,
+                                &.{
+                                    parent,
+                                    ".",
+                                    if (comptime @hasField(Type, "name")) selfVal.name else selfVal.id,
+                                },
+                            );
+                        }
                     } else return {
                         const mem = try gpa.alloc(u8, id.len);
                         @memcpy(mem, id);
@@ -2126,6 +2097,7 @@ fn getUnderlyingType(token: anytype, data: TokenContainer) (DataSearch || Broken
         else => {
             if (comptime @hasField(T, "type")) {
                 switch (data.find(token.type) orelse {
+                    std.log.err("Missing ID {s}", .{token.type});
                     return DataSearch.MissingID;
                 }) {
                     inline else => |value| return getUnderlyingType(value, data),

@@ -1,5 +1,5 @@
 struct Bar {
-    int _3;
+    int barNumber;
 };
 
 namespace Foo {
@@ -28,6 +28,5 @@ class Test2 : public Test {
 
     static const int bar;
 };
-
 
 };  // namespace Foo
