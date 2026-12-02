@@ -27,7 +27,7 @@ fn writeMangledArguments(
     args: []const Argument,
     gpa: std.mem.Allocator,
     data: TokenContainer,
-) (DataSearch || std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+) (DataSearch || std.mem.Allocator.Error)![]u8 {
     var writer = std.Io.Writer.Allocating.init(gpa);
 
     for (args) |arg| {
@@ -39,29 +39,29 @@ fn writeMangledArguments(
             })) {
                 .FundamentalType => |fund| {
                     const value = typeMap.get(fund.name) orelse debug.panic("reached invalid type: {s}", .{fund.name});
-                    try writer.writer.print("{s}", .{value.@"0"});
+                    writer.writer.print("{s}", .{value.@"0"}) catch return error.OutOfMemory;
                     break;
                 },
                 inline .ArrayType, .PointerType => |ptr| {
-                    try writer.writer.print("P", .{});
+                    writer.writer.print("P", .{}) catch return error.OutOfMemory;
                     argType = ptr.type;
                 },
                 .ReferenceType => |ref| {
-                    try writer.writer.print("R", .{});
+                    writer.writer.print("R", .{}) catch return error.OutOfMemory;
                     argType = ref.type;
                 },
                 inline .Union, .Class, .Struct => |cplx| {
-                    try writer.writer.print("{d}{s}", .{ cplx.name.len, cplx.name });
+                    writer.writer.print("{d}{s}", .{ cplx.name.len, cplx.name }) catch return error.OutOfMemory;
                     break;
                 },
                 .CvQualifiedType => |cv| {
-                    try writer.writer.print("{s}", .{if (cv.@"const") "K" else ""});
+                    writer.writer.print("{s}", .{if (cv.@"const") "K" else ""}) catch return error.OutOfMemory;
                     argType = cv.type;
                 },
                 .FunctionType => |f| {
                     const t = try f.writeMangledTypeSig(gpa, data);
                     defer gpa.free(t);
-                    try writer.writer.print("{s}", .{t});
+                    writer.writer.print("{s}", .{t}) catch return error.OutOfMemory;
                 },
                 inline .ElaboratedType, .Typedef => |td| {
                     argType = td.type;
@@ -72,7 +72,7 @@ fn writeMangledArguments(
     } else {
         // the only way to get here is if there're no arguments
         // we break from every other case
-        try writer.writer.print(comptime typeMap.get("void").?.@"0", .{});
+        writer.writer.print(comptime typeMap.get("void").?.@"0", .{}) catch return error.OutOfMemory;
     }
     return writer.toOwnedSlice();
 }
@@ -619,7 +619,12 @@ pub const Class = struct {
                 privateIterator += 1;
             } else switch (field.access) {
                 .public => {
-                    try writer.print("@\"{s}\": {s},\n", .{ field.name, field.type });
+                    const actual = printFormattedType(data, gpa, data.find(field.type) orelse return DataSearch.MissingID) catch |err| switch (err) {
+                        error.InvalidInput => unreachable,
+                        else => |e| return e,
+                    };
+                    defer gpa.free(actual);
+                    try writer.print("@\"{s}\": {s}, // field\n", .{ field.name, actual });
                 },
                 .protected, .private => {
                     const size, const alignment =
@@ -1071,10 +1076,9 @@ pub const FundamentalType = struct {
         bool,
         void,
     };
-    pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
-        _ = gpa;
-        _ = data;
-        const t: FundTypes =
+
+    pub fn print(self: @This(), gpa: std.mem.Allocator) ![]u8 {
+        const fundamental: FundTypes =
             if (std.mem.find(u8, self.name, "float") != null or std.mem.find(u8, self.name, "double") != null)
                 .float
             else if (std.mem.eql(u8, self.name, "void"))
@@ -1083,14 +1087,10 @@ pub const FundamentalType = struct {
                 .bool
             else
                 .int;
-
-        switch (t) {
-            .float => {
-                try writer.print("const {s} = f{d};\n", .{
-                    self.id,
-                    self.size,
-                });
-            },
+        switch (fundamental) {
+            .float => return gpa.print("f{d}", .{
+                self.size,
+            }),
             .int => {
                 const signed: std.builtin.Signedness = if (std.mem.find(u8, self.name, "unsigned") == null) .signed else .unsigned;
 
@@ -1098,18 +1098,22 @@ pub const FundamentalType = struct {
                     .signed => 'i',
                     .unsigned => 'u',
                 };
-                try writer.print("const {s} = {c}{d};\n", .{
-                    self.id,
+                return gpa.print("{c}{d}", .{
                     prefix,
                     self.size,
                 });
             },
             inline .bool, .void => |v| {
-                try writer.print("const {s} = " ++ @tagName(v) ++ ";\n", .{
-                    self.id,
-                });
+                return gpa.print(@tagName(v), .{});
             },
         }
+    }
+
+    pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
+        _ = data;
+        const printed = try self.print(gpa);
+        defer gpa.free(printed);
+        try writer.print("const {s} = {s};\n", .{ self.id, printed });
     }
 };
 
@@ -1236,16 +1240,16 @@ pub const PointerType = struct {
     type: []u8,
     size: u64 = 8,
     @"align": u64 = 8,
-    pub fn write(self: @This(), gpa: std.mem.Allocator, data: TokenContainer, _: void, writer: *std.Io.Writer) !void {
-        const namespaced = namespacedType(self.type, data, gpa) catch |err| switch (err) {
-            error.BrokenType, error.MissingID => {
-                try writer.print("const {s} = ?*anyopaque; //ptr type\n", .{self.id});
-                return;
-            },
-            else => return err,
-        };
-        defer gpa.free(namespaced);
-        try writer.print("const {s} = ?*{s}; //ptr type\n", .{ self.id, namespaced });
+    pub fn write(_: @This(), _: std.mem.Allocator, _: TokenContainer, _: void, _: *std.Io.Writer) !void {
+        // const namespaced = namespacedType(self.type, data, gpa) catch |err| switch (err) {
+        // error.BrokenType, error.MissingID => {
+        // try writer.print("const {s} = ?*anyopaque; //ptr type\n", .{self.id});
+        // return;
+        // },
+        // else => return err,
+        // };
+        // defer gpa.free(namespaced);
+        // try writer.print("const {s} = ?*{s}; //ptr type\n", .{ self.id, namespaced });
     }
 };
 
@@ -1826,7 +1830,7 @@ pub const FunctionType = struct {
         self: FunctionType,
         gpa: std.mem.Allocator,
         data: TokenContainer,
-    ) (DataSearch || std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    ) (DataSearch || std.mem.Allocator.Error)![]u8 {
         const args = try writeMangledArguments(self.arguments, gpa, data);
         defer gpa.free(args);
         return gpa.print("F{s}E", .{args});
@@ -2154,5 +2158,40 @@ fn getTypeSize(token: anytype, data: TokenContainer) (DataSearch || BrokenType)!
     return .{ size, @"align" };
 }
 
+/// returned memory is owned by caller
+fn printFormattedType(data: TokenContainer, gpa: std.mem.Allocator, token: TokenUnion) (DataSearch || BrokenType || InvalidType || std.mem.Allocator.Error)![]const u8 {
+    switch (token) {
+        .FunctionType => |val| {
+            return val.writeMangledTypeSig(gpa, data);
+        },
+        .FundamentalType => |val| {
+            return val.print(gpa);
+        },
+        .ReferenceType, .RValueReferenceType => |val| {
+            const sub = try printFormattedType(data, gpa, data.find(val.type) orelse return error.MissingID);
+            defer gpa.free(sub);
+            return gpa.print("*{s}", .{sub});
+        },
+        .PointerType => |val| {
+            const sub = try printFormattedType(data, gpa, data.find(val.type) orelse return error.MissingID);
+            defer gpa.free(sub);
+            return gpa.print("?*{s}", .{sub});
+        },
+        .CvQualifiedType => |val| {
+            const sub = try printFormattedType(data, gpa, data.find(val.type) orelse return error.MissingID);
+            defer gpa.free(sub);
+            if (val.@"volatile")
+                return gpa.print("volatile {s}", .{sub})
+            else
+                return gpa.print("const {s}", .{sub});
+        },
+        else => unreachable,
+        // inline else => |opened, tag| {
+        // const Type = @field(@This(), @tagName(tag));
+        // },
+    }
+}
+
 pub const DataSearch = error{MissingID};
 pub const BrokenType = error{BrokenType};
+pub const InvalidType = error{InvalidInput};

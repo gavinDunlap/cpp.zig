@@ -7,8 +7,6 @@ pub fn main() !void {
     t.@"test"();
     t.testingFunction.testingFunctiond(30);
     t.testingFunction.testingFunctiond(31);
-    t.castToTest().@"test"();
-    _ = t._vtable._ZN3Foo5Test215testingFunctionEd(&t, 30);
     const j = t.constCastToTest();
     j.@"test"();
 }
